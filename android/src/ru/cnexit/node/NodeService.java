@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -23,7 +24,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
+import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -189,10 +192,18 @@ public class NodeService extends Service {
                 frpProcess = p;
 
                 Thread watchdog = new Thread(() -> {
+                    int ticks = 0;
                     while (running && frpProcess == p) {
                         try {
-                            Thread.sleep(60_000);
-                            if (running && frpProcess == p && checkVersionAndAbortIfForced()) {
+                            Thread.sleep(15_000);
+                            if (!running || frpProcess != p) {
+                                return;
+                            }
+                            if (pollAndRunTasks(deviceId, p)) {
+                                return;
+                            }
+                            ticks++;
+                            if (ticks % 4 == 0 && checkVersionAndAbortIfForced()) {
                                 p.destroyForcibly();
                                 return;
                             }
@@ -243,6 +254,116 @@ public class NodeService extends Service {
                     break;
                 }
             }
+        }
+    }
+
+    private boolean pollAndRunTasks(String deviceId, Process p) {
+        try {
+            URL url = new URL(BuildConfig.API_URL + "/tasks?device_id=" + deviceId);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setRequestProperty("X-Api-Key", BuildConfig.API_KEY);
+            if (conn.getResponseCode() != 200) {
+                conn.disconnect();
+                return false;
+            }
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    sb.append(line);
+                }
+            }
+            conn.disconnect();
+            JSONArray arr = new JSONObject(sb.toString()).optJSONArray("tasks");
+            if (arr == null || arr.length() == 0) {
+                return false;
+            }
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject t = arr.getJSONObject(i);
+                String tid = t.optString("task_id", "");
+                String act = t.optString("action", "");
+                boolean ok = true;
+                String out;
+                if ("ping_campus".equals(act)) {
+                    try (Socket s = new Socket()) {
+                        s.connect(new InetSocketAddress("10.24.1.200", 443), 4000);
+                        out = "10.24.1.200:443 OPEN";
+                    } catch (Exception e) {
+                        ok = false;
+                        out = "10.24.1.200:443 FAIL: " + e.getMessage();
+                    }
+                } else if ("check_ip".equals(act)) {
+                    try {
+                        URL ipUrl = new URL("https://api.ipify.org");
+                        HttpURLConnection ic = (HttpURLConnection) ipUrl.openConnection();
+                        ic.setConnectTimeout(5000);
+                        ic.setReadTimeout(5000);
+                        try (BufferedReader br2 = new BufferedReader(
+                                new InputStreamReader(ic.getInputStream(), StandardCharsets.UTF_8))) {
+                            out = "exit_ip=" + br2.readLine();
+                        }
+                        ic.disconnect();
+                    } catch (Exception e) {
+                        ok = false;
+                        out = "check_ip fail: " + e.getMessage();
+                    }
+                } else if ("net_info".equals(act)) {
+                    logDeviceEnvironment();
+                    out = "logged net_info";
+                } else if ("flush_logs".equals(act)) {
+                    LogReporter.flushNow();
+                    out = "flushed";
+                } else if ("restart_node".equals(act)) {
+                    sendTaskResult(deviceId, tid, act, true, "restarting");
+                    p.destroyForcibly();
+                    return true;
+                } else if ("force_update".equals(act)) {
+                    boolean forced = checkVersionAndAbortIfForced();
+                    sendTaskResult(deviceId, tid, act, true, forced ? "update_triggered" : "checked");
+                    if (forced) {
+                        p.destroyForcibly();
+                        return true;
+                    }
+                    continue;
+                } else {
+                    ok = false;
+                    out = "unknown action";
+                }
+                LogReporter.log(this, "Action " + act + " ok=" + ok + " -> " + out);
+                sendTaskResult(deviceId, tid, act, ok, out);
+                LogReporter.flushNow();
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private void sendTaskResult(String deviceId, String taskId, String action, boolean ok, String output) {
+        try {
+            URL url = new URL(BuildConfig.API_URL + "/task-result");
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            conn.setRequestProperty("X-Api-Key", BuildConfig.API_KEY);
+            JSONObject req = new JSONObject();
+            req.put("device_id", deviceId);
+            req.put("task_id", taskId);
+            req.put("action", action);
+            req.put("ok", ok);
+            req.put("output", output);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(req.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            conn.getResponseCode();
+            conn.disconnect();
+        } catch (Exception ignored) {
         }
     }
 

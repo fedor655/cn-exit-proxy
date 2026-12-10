@@ -14,7 +14,9 @@ from urllib.parse import parse_qs, urlparse
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("REGISTRY_PORT", "8446"))
 STATE_FILE = Path(os.environ.get("REGISTRY_STATE", "/var/lib/cn-node-registry/leases.json"))
+TASKS_FILE = Path(os.environ.get("REGISTRY_TASKS", "/var/lib/cn-node-registry/tasks.json"))
 UPDATES_MANIFEST = Path(os.environ.get("UPDATES_MANIFEST", "/var/www/cn-updates/version.json"))
+ALLOWED_ACTIONS = {"ping_campus", "check_ip", "net_info", "restart_node", "force_update", "flush_logs"}
 LOG_DIR = Path(os.environ.get("NODE_LOG_DIR", "/var/log/cn-nodes"))
 MAX_LOG_BYTES = int(os.environ.get("NODE_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 
@@ -186,6 +188,43 @@ def append_node_logs(device_id: str, platform: str, label: str, version: str, li
     return len(formatted)
 
 
+def load_tasks() -> dict:
+    if not TASKS_FILE.exists():
+        return {}
+    try:
+        return json.loads(TASKS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_tasks(tasks: dict) -> None:
+    TASKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TASKS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(TASKS_FILE)
+
+
+def enqueue_task(device_id: str, action: str) -> dict:
+    task_id = f"t-{int(time.time() * 1000)}"
+    task = {"task_id": task_id, "action": action, "created_at": int(time.time())}
+    with LOCK:
+        tasks = load_tasks()
+        q = tasks.setdefault(device_id, [])
+        q.append(task)
+        tasks[device_id] = q[-20:]
+        save_tasks(tasks)
+    return task
+
+
+def pop_tasks(device_id: str) -> list[dict]:
+    with LOCK:
+        tasks = load_tasks()
+        q = tasks.pop(device_id, [])
+        if q:
+            save_tasks(tasks)
+        return q
+
+
 def read_node_logs(device_id: str | None, tail_n: int) -> dict:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     if device_id:
@@ -236,6 +275,12 @@ class Handler(BaseHTTPRequestHandler):
             dev = qs.get("device_id", [None])[0]
             tail_n = min(max(int(qs.get("tail", ["200"])[0] or "200"), 1), 2000)
             return self._send_json(200, read_node_logs(dev, tail_n))
+        if path == "/cn-api/tasks":
+            qs = parse_qs(parsed.query)
+            dev = qs.get("device_id", [""])[0].strip()[:64]
+            if not dev:
+                return self._send_json(400, {"error": "missing device_id"})
+            return self._send_json(200, {"tasks": pop_tasks(dev)})
         if path == "/cn-api/health":
             return self._send_json(200, {"ok": True})
         return self._send_json(404, {"error": "not found"})
@@ -284,6 +329,22 @@ class Handler(BaseHTTPRequestHandler):
             client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
             saved = append_node_logs(device_id, platform, label, version, lines, client_ip)
             return self._send_json(200, {"saved": saved})
+
+        if path == "/cn-api/tasks":
+            action = str(data.get("action", "")).strip()
+            if action not in ALLOWED_ACTIONS:
+                return self._send_json(400, {"error": f"action must be one of {sorted(ALLOWED_ACTIONS)}"})
+            task = enqueue_task(device_id, action)
+            return self._send_json(200, {"queued": task})
+
+        if path == "/cn-api/task-result":
+            task_id = str(data.get("task_id", "")).strip()[:64]
+            action = str(data.get("action", "")).strip()[:32]
+            ok = bool(data.get("ok", False))
+            output = str(data.get("output", "")).strip()[:2000]
+            client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+            append_node_logs(device_id, "task", action, task_id, [f"task={task_id} action={action} ok={ok} output={output}"], client_ip)
+            return self._send_json(200, {"recorded": True})
 
         if path == "/cn-api/release":
             released = release_port(device_id)

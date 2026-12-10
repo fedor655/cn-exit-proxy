@@ -87,6 +87,81 @@ function Stop-OwnProcesses {
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
+function Send-TaskResult {
+  param([string]$TaskId, [string]$Action, [bool]$Ok, [string]$Output)
+  try {
+    $payload = @{
+      device_id = $deviceId
+      task_id   = $TaskId
+      action    = $Action
+      ok        = $Ok
+      output    = $Output
+    } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Post -Uri "$apiUrl/task-result" `
+      -Headers @{ 'X-Api-Key' = $nodeCfg.api_key } `
+      -ContentType 'application/json; charset=utf-8' `
+      -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) `
+      -TimeoutSec 6 | Out-Null
+  } catch {
+  }
+}
+
+function Invoke-NodeAction {
+  param($Task, $FrpcProc, [int]$LocalSocksPort, [string]$SocksUser, [string]$SocksPass)
+  $act = $Task.action
+  $tid = $Task.task_id
+  $ok = $true
+  $out = ''
+  try {
+    switch ($act) {
+      'ping_campus' {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $ar = $c.BeginConnect('10.24.1.200', 443, $null, $null)
+        $ok = $ar.AsyncWaitHandle.WaitOne(4000, $false) -and $c.Connected
+        $c.Close()
+        $out = if ($ok) { '10.24.1.200:443 OPEN' } else { '10.24.1.200:443 TIMEOUT' }
+      }
+      'check_ip' {
+        $ip = (& curl.exe -s --max-time 6 --socks5-hostname "${SocksUser}:${SocksPass}@127.0.0.1:$LocalSocksPort" https://api.ipify.org 2>&1) -join ' '
+        $out = "exit_ip=$ip"
+      }
+      'net_info' {
+        $r = Find-NetRoute -RemoteIPAddress '10.24.1.200' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $ads = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.Name }) -join ','
+        $out = "up=[$ads] route_10.24=$($r.InterfaceAlias)"
+      }
+      'flush_logs' {
+        Flush-NodeLogs
+        $out = 'flushed'
+      }
+      'restart_node' {
+        $out = 'restarting'
+        Send-TaskResult -TaskId $tid -Action $act -Ok $true -Output $out
+        if ($FrpcProc -and -not $FrpcProc.HasExited) { Stop-Process -Id $FrpcProc.Id -Force -ErrorAction SilentlyContinue }
+        return 'restart'
+      }
+      'force_update' {
+        if (Invoke-SelfUpdate) {
+          Send-TaskResult -TaskId $tid -Action $act -Ok $true -Output 'updating'
+          return 'update'
+        }
+        $out = 'already up to date'
+      }
+      default {
+        $ok = $false
+        $out = "unknown action: $act"
+      }
+    }
+  } catch {
+    $ok = $false
+    $out = $_.Exception.Message
+  }
+  Add-NodeLog "Action $act ($tid) ok=$ok -> $out"
+  Send-TaskResult -TaskId $tid -Action $act -Ok $ok -Output $out
+  Flush-NodeLogs
+  return 'ok'
+}
+
 function Test-UpdateAvailable {
   try {
     $m = Invoke-RestMethod -Method Get -Uri "$apiUrl/version" `
@@ -287,6 +362,7 @@ remotePort = $remotePort
 
       [long]$xo = 0; [long]$xe = 0; [long]$fo = 0; [long]$fe = 0
       $lastUpdateCheck = Get-Date
+      $lastTaskCheck = Get-Date
       while (-not $frpcProc.HasExited) {
         Start-Sleep -Seconds 5
         Read-NewFileLines -Path $xrayOutLog -Offset ([ref]$xo) -Prefix '[xray]'
@@ -294,6 +370,20 @@ remotePort = $remotePort
         Read-NewFileLines -Path $frpcOutLog -Offset ([ref]$fo) -Prefix '[frpc]'
         Read-NewFileLines -Path $frpcErrLog -Offset ([ref]$fe) -Prefix '[frpc-err]'
         Flush-NodeLogs
+
+        if (((Get-Date) - $lastTaskCheck).TotalSeconds -ge 15) {
+          $lastTaskCheck = Get-Date
+          try {
+            $tResp = Invoke-RestMethod -Method Get -Uri "$apiUrl/tasks?device_id=$deviceId" `
+              -Headers @{ 'X-Api-Key' = $nodeCfg.api_key } -TimeoutSec 5
+            foreach ($t in @($tResp.tasks)) {
+              $res = Invoke-NodeAction -Task $t -FrpcProc $frpcProc -LocalSocksPort $localSocksPort -SocksUser $lease.socks_user -SocksPass $lease.socks_pass
+              if ($res -eq 'update') { exit 42 }
+              if ($res -eq 'restart') { break }
+            }
+          } catch {
+          }
+        }
 
         if (((Get-Date) - $lastUpdateCheck).TotalSeconds -ge 60) {
           $lastUpdateCheck = Get-Date
