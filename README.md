@@ -16,11 +16,17 @@
 ---
 
 ## Структура проекта
-- `deploy/cn-node-registry/server.py` — лёгкий HTTP API реестра портов (`127.0.0.1:8446` за nginx)
-- `android/` — исходники Android-приложения (`MainActivity.java`, `NodeService.java`, `build-apk.ps1`)
-- `node-pc/` — универсальная нода для Windows (`node.ps1`, `build-node-win.ps1`)
+- `deploy/cn-node-registry/server.py` — лёгкий HTTP API реестра портов и версий (`127.0.0.1:8446` за nginx)
+- `deploy/publish-update.ps1` — сборка `CN-Exit.apk` / `cn-node-win.zip` и выкладка обновлений на VPS
+- `android/` — исходники Android-приложения (`MainActivity.java`, `NodeService.java`, `ApkProvider.java`, `build-apk.ps1`)
+- `node-pc/` — универсальная нода для Windows с автообновлением (`node.ps1`, `version.txt`, `build-node-win.ps1`)
 - `client-ru/` — клиентский запуск (`start.bat`, `run.ps1`)
 - `.env.example` — шаблон переменных окружения (реальные ключи и адреса хранятся в `.env`, который в `.gitignore`)
+
+## Удалённое обновление
+- **Windows-нода:** при старте и каждые 15 минут проверяет `GET /cn-api/version`; если вышла новая `win_version`, скачивает `cn-node-win-patch.zip` (~10 КБ), сверяет SHA-256 и перезапускается сама.
+- **Android-приложение:** при открытии проверяет `GET /cn-api/version`; если `android_version_code` новее, показывает кнопку **«Обновить»**, скачивает `CN-Exit.apk`, проверяет SHA-256 и запускает штатное обновление поверх текущей версии.
+- Чтобы выкатить обновление всем сразу: поднимите версию в `node-pc/version.txt` и `android/AndroidManifest.xml`, затем запустите `powershell -ExecutionPolicy Bypass -File deploy/publish-update.ps1`.
 
 ---
 

@@ -14,6 +14,9 @@ $apiUrl = $envMap['CN_API_URL']
 $apiKey = $envMap['CN_API_KEY']
 if (-not $apiUrl -or -not $apiKey) { throw 'CN_API_URL and CN_API_KEY must be set in .env' }
 
+$manifestText = Get-Content (Join-Path $PSScriptRoot 'AndroidManifest.xml') -Raw
+$versionCode = if ($manifestText -match 'android:versionCode="(\d+)"') { [int]$matches[1] } else { 1 }
+
 # Generate BuildConfig.java (gitignored)
 $buildCfgPath = Join-Path $PSScriptRoot 'src\ru\cnexit\node\BuildConfig.java'
 $buildCfg = @"
@@ -22,6 +25,7 @@ package ru.cnexit.node;
 public final class BuildConfig {
     public static final String API_URL = "$apiUrl";
     public static final String API_KEY = "$apiKey";
+    public static final int VERSION_CODE = $versionCode;
 }
 "@
 [IO.File]::WriteAllText($buildCfgPath, $buildCfg, [System.Text.UTF8Encoding]::new($false))

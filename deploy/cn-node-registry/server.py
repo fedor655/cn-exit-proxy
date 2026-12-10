@@ -13,6 +13,7 @@ from pathlib import Path
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("REGISTRY_PORT", "8446"))
 STATE_FILE = Path(os.environ.get("REGISTRY_STATE", "/var/lib/cn-node-registry/leases.json"))
+UPDATES_MANIFEST = Path(os.environ.get("UPDATES_MANIFEST", "/var/www/cn-updates/version.json"))
 
 POOL_START = int(os.environ.get("POOL_START", "11084"))
 POOL_END = int(os.environ.get("POOL_END", "11099"))
@@ -176,6 +177,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(401, {"error": "unauthorized"})
         if self.path.rstrip("/") == "/cn-api/nodes":
             return self._send_json(200, {"nodes": list_online_nodes()})
+        if self.path.rstrip("/") == "/cn-api/version":
+            if not UPDATES_MANIFEST.exists():
+                return self._send_json(200, {})
+            try:
+                return self._send_json(200, json.loads(UPDATES_MANIFEST.read_text(encoding="utf-8")))
+            except Exception:
+                return self._send_json(500, {"error": "invalid manifest"})
         if self.path.rstrip("/") == "/cn-api/health":
             return self._send_json(200, {"ok": True})
         return self._send_json(404, {"error": "not found"})

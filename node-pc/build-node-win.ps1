@@ -17,7 +17,6 @@ $cfgObj = @{
 $outDir = Join-Path $root 'out'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-# Ensure frpc.exe & xray.exe exist in node-pc (extract from existing zip if needed, else download)
 $frpcBin = Join-Path $PSScriptRoot 'frpc.exe'
 $xrayBin = Join-Path $PSScriptRoot 'xray.exe'
 $legacyZip = Join-Path $outDir 'cn-Timofey-proxy.zip'
@@ -38,7 +37,9 @@ $startBat = @(
   '@echo off'
   'cd /d "%~dp0"'
   'title CN Exit Node (Keep Open)'
+  ':run'
   'powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0node.ps1"'
+  'if errorlevel 42 if not errorlevel 43 goto run'
 ) -join "`r`n"
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'start.bat'), $startBat + "`r`n", $enc)
 
@@ -52,18 +53,28 @@ $instBat = @(
 ) -join "`r`n"
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'install-autostart.bat'), $instBat + "`r`n", $enc)
 
+# 1. Full zip (cn-node-win.zip)
 $stage = Join-Path $outDir 'cn-node-win'
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-foreach ($f in @('start.bat', 'install-autostart.bat', 'node.ps1', 'node-config.json', 'frpc.exe', 'xray.exe')) {
+foreach ($f in @('start.bat', 'install-autostart.bat', 'node.ps1', 'node-config.json', 'version.txt', 'frpc.exe', 'xray.exe')) {
   Copy-Item (Join-Path $PSScriptRoot $f) (Join-Path $stage $f) -Force
 }
-
 $zipOut = Join-Path $outDir 'cn-node-win.zip'
 if (Test-Path $zipOut) { Remove-Item -Force $zipOut }
 Compress-Archive -Path $stage -DestinationPath $zipOut
 Remove-Item -Recurse -Force $stage
 
-Write-Host "Built universal PC node zip: $zipOut"
-tar -tf $zipOut
-Get-Item $zipOut | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB, 2)}}
+# 2. Lightweight script patch zip (cn-node-win-patch.zip) for remote auto-updates
+$patchStage = Join-Path $outDir '_win_patch'
+if (Test-Path $patchStage) { Remove-Item -Recurse -Force $patchStage }
+New-Item -ItemType Directory -Force -Path $patchStage | Out-Null
+foreach ($f in @('start.bat', 'install-autostart.bat', 'node.ps1', 'version.txt')) {
+  Copy-Item (Join-Path $PSScriptRoot $f) (Join-Path $patchStage $f) -Force
+}
+$patchZip = Join-Path $outDir 'cn-node-win-patch.zip'
+if (Test-Path $patchZip) { Remove-Item -Force $patchZip }
+Compress-Archive -Path "$patchStage\*" -DestinationPath $patchZip
+Remove-Item -Recurse -Force $patchStage
+
+Write-Host "Built: $zipOut & $patchZip"

@@ -4,6 +4,10 @@ $cfgFile = Join-Path $dir 'node-config.json'
 if (-not (Test-Path $cfgFile)) { throw "Missing node-config.json in $dir" }
 $nodeCfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
 
+$verFile = Join-Path $dir 'version.txt'
+$localVerStr = if (Test-Path $verFile) { (Get-Content $verFile -Raw).Trim() } else { '0.0.0' }
+$localVer = [version]$localVerStr
+
 $stateDir = Join-Path $env:LOCALAPPDATA 'cn-exit-node'
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 $idFile = Join-Path $stateDir 'device-id.txt'
@@ -17,10 +21,49 @@ if (Test-Path $idFile) {
 $xrayExe = Join-Path $dir 'xray.exe'
 $frpcExe = Join-Path $dir 'frpc.exe'
 
-function Stop-OwnXray {
-  Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -eq $xrayExe } |
+function Stop-OwnProcesses {
+  Get-CimInstance Win32_Process -Filter "Name='xray.exe' OR Name='frpc.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ExecutablePath -in @($xrayExe, $frpcExe) } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+function Test-UpdateAvailable {
+  try {
+    $m = Invoke-RestMethod -Method Get -Uri ($nodeCfg.api_url.TrimEnd('/') + '/version') `
+      -Headers @{ 'X-Api-Key' = $nodeCfg.api_key } -TimeoutSec 8
+    if ($m.win_version -and ([version]$m.win_version -gt $localVer) -and $m.win_url -and $m.win_sha256) {
+      return $m
+    }
+  } catch {
+  }
+  return $null
+}
+
+function Invoke-SelfUpdate {
+  $m = Test-UpdateAvailable
+  if (-not $m) { return $false }
+
+  Write-Host ("Updating node from {0} to {1}..." -f $localVerStr, $m.win_version)
+  $tmpZip = Join-Path $stateDir 'update.zip'
+  $tmpExt = Join-Path $stateDir 'update_extract'
+  if (Test-Path $tmpExt) { Remove-Item -Recurse -Force $tmpExt }
+  Invoke-WebRequest -Uri $m.win_url -OutFile $tmpZip -UseBasicParsing -TimeoutSec 30
+
+  $actualHash = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($actualHash -ne $m.win_sha256.ToLowerInvariant()) {
+    Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+    throw "Update SHA256 mismatch: $actualHash"
+  }
+
+  Stop-OwnProcesses
+  Expand-Archive -Path $tmpZip -DestinationPath $tmpExt -Force
+  Get-ChildItem $tmpExt -File | Where-Object { $_.Name -ne 'node-config.json' } | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $dir $_.Name) -Force
+  }
+  Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $tmpExt -ErrorAction SilentlyContinue
+  Write-Host ("Updated to {0}, restarting..." -f $m.win_version)
+  return $true
 }
 
 function Write-XrayConfig {
@@ -46,7 +89,6 @@ function Write-XrayConfig {
 
   $physSockopt = if ($physRoute) { @{ interface = $physRoute; domainStrategy = "UseIPv4" } } else { @{ domainStrategy = "UseIPv4" } }
   if ($campusRouteAlias -and ($campusRouteAlias -notmatch 'SCVPN|sing-tun')) {
-    # Windows already routes 10.24.1.200 directly (e.g. EasyConnect/aTrust or campus Wi-Fi) -> do not override!
     $campusSockopt = @{ domainStrategy = "UseIPv4" }
     $campusDesc = "OS-Route ($campusRouteAlias)"
   } else {
@@ -94,14 +136,20 @@ function Write-XrayConfig {
 }
 
 Write-Host '============================================'
-Write-Host ' CN Exit Universal Node (Windows)'
+Write-Host (" CN Exit Universal Node v{0} (Windows)" -f $localVerStr)
 Write-Host ' Keep this window open (you can minimize it)'
 Write-Host ' Press Ctrl+C to stop.'
 Write-Host '============================================'
 
 try {
   while ($true) {
-    Stop-OwnXray
+    Stop-OwnProcesses
+    try {
+      if (Invoke-SelfUpdate) { exit 42 }
+    } catch {
+      Write-Host ("Update check skipped: {0}" -f $_.Exception.Message)
+    }
+
     try {
       $body = @{
         device_id = $deviceId
@@ -146,16 +194,28 @@ remotePort = $remotePort
       Start-Process -FilePath $xrayExe -ArgumentList 'run', '-c', "`"$(Join-Path $dir 'xray.json')`"" -WindowStyle Hidden
       Start-Sleep -Seconds 1
 
-      & $frpcExe -c $frpcPath
+      $frpcProc = Start-Process -FilePath $frpcExe -ArgumentList '-c', "`"$frpcPath`"" -NoNewWindow -PassThru
+      $lastCheck = Get-Date
+      while (-not $frpcProc.HasExited) {
+        Start-Sleep -Seconds 10
+        if (((Get-Date) - $lastCheck).TotalMinutes -ge 15) {
+          $lastCheck = Get-Date
+          if (Test-UpdateAvailable) {
+            Write-Host 'New version detected while running; applying update...'
+            if (-not $frpcProc.HasExited) { Stop-Process -Id $frpcProc.Id -Force -ErrorAction SilentlyContinue }
+            if (Invoke-SelfUpdate) { exit 42 }
+          }
+        }
+      }
     } catch {
       Write-Host ("Error: {0}" -f $_.Exception.Message)
     } finally {
-      Stop-OwnXray
+      Stop-OwnProcesses
     }
 
     Write-Host 'Reconnecting in 5 seconds...'
     Start-Sleep -Seconds 5
   }
 } finally {
-  Stop-OwnXray
+  Stop-OwnProcesses
 }

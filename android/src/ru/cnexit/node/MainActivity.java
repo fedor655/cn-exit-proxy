@@ -9,17 +9,41 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 public class MainActivity extends Activity {
     private static final int REQ_NOTIF = 101;
+    private static final int REQ_INSTALL = 102;
+
     private Button nodeButton;
+    private Button updateButton;
     private String currentState = NodeService.STATE_IDLE;
+
+    private String pendingApkUrl;
+    private String pendingApkSha256;
+    private String pendingVersionName;
+    private volatile boolean downloadingUpdate = false;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override
@@ -38,19 +62,39 @@ public class MainActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#0D1117"));
 
+        LinearLayout centerBox = new LinearLayout(this);
+        centerBox.setOrientation(LinearLayout.VERTICAL);
+        centerBox.setGravity(Gravity.CENTER_HORIZONTAL);
+
         nodeButton = new Button(this);
         nodeButton.setAllCaps(false);
         nodeButton.setTextColor(Color.WHITE);
         nodeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
         nodeButton.setElevation(dp(8));
+        centerBox.addView(nodeButton, new LinearLayout.LayoutParams(dp(240), dp(72)));
 
-        int w = dp(240);
-        int h = dp(72);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.CENTER);
-        root.addView(nodeButton, lp);
+        updateButton = new Button(this);
+        updateButton.setAllCaps(false);
+        updateButton.setTextColor(Color.parseColor("#93C5FD"));
+        updateButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        updateButton.setVisibility(View.GONE);
+        GradientDrawable updBg = new GradientDrawable();
+        updBg.setColor(Color.parseColor("#161B22"));
+        updBg.setStroke(dp(1), Color.parseColor("#30363D"));
+        updBg.setCornerRadius(dp(22));
+        updateButton.setBackground(updBg);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(dp(220), dp(44));
+        ulp.topMargin = dp(18);
+        centerBox.addView(updateButton, ulp);
+
+        root.addView(centerBox, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER));
         setContentView(root);
 
         nodeButton.setOnClickListener(v -> onNodeButtonClick());
+        updateButton.setOnClickListener(v -> onUpdateClick());
         applyState(NodeService.getState());
     }
 
@@ -64,6 +108,7 @@ public class MainActivity extends Activity {
             registerReceiver(stateReceiver, filter);
         }
         applyState(NodeService.getState());
+        checkUpdateAsync();
     }
 
     @Override
@@ -132,6 +177,129 @@ public class MainActivity extends Activity {
         bg.setCornerRadius(dp(36));
         nodeButton.setBackground(bg);
         nodeButton.setText(text);
+    }
+
+    private void checkUpdateAsync() {
+        new Thread(() -> {
+            try {
+                URL url = new URL(BuildConfig.API_URL + "/version");
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(6000);
+                conn.setRequestProperty("X-Api-Key", BuildConfig.API_KEY);
+                if (conn.getResponseCode() != 200) {
+                    conn.disconnect();
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+                conn.disconnect();
+                JSONObject m = new JSONObject(sb.toString());
+                int remoteCode = m.optInt("android_version_code", 0);
+                String apkUrl = m.optString("android_url", "");
+                String sha = m.optString("android_sha256", "");
+                String vName = m.optString("android_version_name", "");
+                if (remoteCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty() && !sha.isEmpty()) {
+                    pendingApkUrl = apkUrl;
+                    pendingApkSha256 = sha;
+                    pendingVersionName = vName;
+                    runOnUiThread(() -> {
+                        if (!downloadingUpdate) {
+                            updateButton.setText("Обновить (v" + vName + ")");
+                            updateButton.setVisibility(View.VISIBLE);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {
+            }
+        }, "cn-upd-check").start();
+    }
+
+    private void onUpdateClick() {
+        if (downloadingUpdate || pendingApkUrl == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName()));
+            startActivityForResult(permIntent, REQ_INSTALL);
+            return;
+        }
+        downloadAndInstallUpdate();
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_INSTALL && Build.VERSION.SDK_INT >= 26
+                && getPackageManager().canRequestPackageInstalls()) {
+            downloadAndInstallUpdate();
+        }
+    }
+
+    private void downloadAndInstallUpdate() {
+        downloadingUpdate = true;
+        updateButton.setText("Загрузка…");
+        new Thread(() -> {
+            try {
+                URL url = new URL(pendingApkUrl);
+                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                if (conn.getResponseCode() != 200) {
+                    throw new IllegalStateException("HTTP " + conn.getResponseCode());
+                }
+                File tmp = new File(getFilesDir(), "update.tmp");
+                MessageDigest md = MessageDigest.getInstance("SHA-256");
+                try (InputStream is = conn.getInputStream();
+                     FileOutputStream fos = new FileOutputStream(tmp, false)) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        md.update(buf, 0, n);
+                    }
+                }
+                conn.disconnect();
+                byte[] digest = md.digest();
+                StringBuilder hex = new StringBuilder();
+                for (byte b : digest) {
+                    hex.append(String.format("%02x", b));
+                }
+                if (!hex.toString().equalsIgnoreCase(pendingApkSha256)) {
+                    tmp.delete();
+                    throw new SecurityException("SHA256 mismatch");
+                }
+                File outApk = new File(getFilesDir(), "update.apk");
+                if (outApk.exists()) {
+                    outApk.delete();
+                }
+                if (!tmp.renameTo(outApk)) {
+                    throw new IllegalStateException("Rename failed");
+                }
+                runOnUiThread(() -> {
+                    downloadingUpdate = false;
+                    updateButton.setText("Обновить (v" + pendingVersionName + ")");
+                    Uri apkUri = Uri.parse("content://ru.cnexit.node.provider/update.apk");
+                    Intent installIntent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
+                    installIntent.setData(apkUri);
+                    installIntent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(installIntent);
+                });
+            } catch (Exception ignored) {
+                runOnUiThread(() -> {
+                    downloadingUpdate = false;
+                    updateButton.setText("Ошибка · Повторить");
+                });
+            }
+        }, "cn-upd-dl").start();
     }
 
     private int dp(int value) {
