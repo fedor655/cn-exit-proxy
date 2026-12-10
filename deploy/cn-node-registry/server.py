@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Lightweight lease/port-allocation service for universal CN exit nodes."""
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOST = "127.0.0.1"
+PORT = int(os.environ.get("REGISTRY_PORT", "8446"))
+STATE_FILE = Path(os.environ.get("REGISTRY_STATE", "/var/lib/cn-node-registry/leases.json"))
+
+POOL_START = int(os.environ.get("POOL_START", "11084"))
+POOL_END = int(os.environ.get("POOL_END", "11099"))
+BRIDGE_OFFSET = int(os.environ.get("BRIDGE_OFFSET", "1000"))
+
+SERVER_ADDR = os.environ["SERVER_ADDR"]
+SERVER_PORT = int(os.environ.get("SERVER_PORT", "8444"))
+FRP_TOKEN = os.environ["FRP_TOKEN"]
+SOCKS_USER = os.environ["POOL_SOCKS_USER"]
+SOCKS_PASS = os.environ["POOL_SOCKS_PASS"]
+API_KEY = os.environ["POOL_API_KEY"]
+
+LOCK = threading.Lock()
+
+
+def get_listening_ports() -> set[int]:
+    """Return loopback TCP ports currently in LISTEN state via `ss -tln`."""
+    try:
+        out = subprocess.check_output(["ss", "-tln"], text=True, timeout=3)
+    except Exception:
+        return set()
+    ports = set()
+    for line in out.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        m = re.search(r":(\d+)$", parts[3])
+        if m:
+            ports.add(int(m.group(1)))
+    return ports
+
+
+def load_leases() -> dict:
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_leases(leases: dict) -> None:
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(leases, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def lease_port(device_id: str, platform: str, label: str) -> int:
+    now = int(time.time())
+    with LOCK:
+        leases = load_leases()
+        listening = get_listening_ports()
+
+        # Reuse existing port for this device if free or already held by it
+        existing = leases.get(device_id)
+        if existing:
+            p = int(existing.get("port", 0))
+            if POOL_START <= p <= POOL_END:
+                conflict = any(
+                    k != device_id and int(v.get("port", 0)) == p and p in listening
+                    for k, v in leases.items()
+                )
+                if not conflict:
+                    leases[device_id] = {
+                        "port": p,
+                        "platform": platform,
+                        "label": label,
+                        "leased_at": existing.get("leased_at", now),
+                        "last_seen": now,
+                    }
+                    save_leases(leases)
+                    return p
+
+        # Find port not currently listening and not recently leased by another device
+        busy_recent = {
+            int(v["port"])
+            for k, v in leases.items()
+            if k != device_id and (now - int(v.get("last_seen", 0))) < 120
+        }
+        chosen = None
+        for p in range(POOL_START, POOL_END + 1):
+            if p not in listening and p not in busy_recent:
+                chosen = p
+                break
+        if chosen is None:
+            for p in range(POOL_START, POOL_END + 1):
+                if p not in listening:
+                    chosen = p
+                    break
+        if chosen is None:
+            raise RuntimeError("No free ports in pool")
+
+        leases[device_id] = {
+            "port": chosen,
+            "platform": platform,
+            "label": label,
+            "leased_at": now,
+            "last_seen": now,
+        }
+        save_leases(leases)
+        return chosen
+
+
+def release_port(device_id: str) -> bool:
+    with LOCK:
+        leases = load_leases()
+        if device_id in leases:
+            del leases[device_id]
+            save_leases(leases)
+            return True
+        return False
+
+
+def list_online_nodes() -> list[dict]:
+    listening = get_listening_ports()
+    with LOCK:
+        leases = load_leases()
+    by_port = {}
+    for dev_id, info in leases.items():
+        p = int(info.get("port", 0))
+        prev = by_port.get(p)
+        if prev is None or int(info.get("last_seen", 0)) > int(prev.get("last_seen", 0)):
+            by_port[p] = {"device_id": dev_id, **info}
+
+    nodes = []
+    if 11080 in listening:
+        nodes.append({"remote_port": 11080, "bridge_port": 11081, "platform": "legacy", "label": "Timofey"})
+    if 11082 in listening:
+        nodes.append({"remote_port": 11082, "bridge_port": 11083, "platform": "legacy", "label": "Alexander"})
+    for p in range(POOL_START, POOL_END + 1):
+        if p in listening:
+            meta = by_port.get(p, {})
+            nodes.append({
+                "remote_port": p,
+                "bridge_port": p + BRIDGE_OFFSET,
+                "platform": meta.get("platform", "unknown"),
+                "label": meta.get("label", f"node-{p}"),
+                "device_id": meta.get("device_id", ""),
+            })
+    return nodes
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def _send_json(self, code: int, payload: dict):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth_ok(self) -> bool:
+        return self.headers.get("X-Api-Key", "") == API_KEY
+
+    def do_GET(self):
+        if not self._auth_ok():
+            return self._send_json(401, {"error": "unauthorized"})
+        if self.path.rstrip("/") == "/cn-api/nodes":
+            return self._send_json(200, {"nodes": list_online_nodes()})
+        if self.path.rstrip("/") == "/cn-api/health":
+            return self._send_json(200, {"ok": True})
+        return self._send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._auth_ok():
+            return self._send_json(401, {"error": "unauthorized"})
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(min(length, 8192)) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            return self._send_json(400, {"error": "invalid json"})
+
+        path = self.path.rstrip("/")
+        device_id = str(data.get("device_id", "")).strip()[:64]
+        if not device_id or not re.match(r"^[A-Za-z0-9._-]+$", device_id):
+            return self._send_json(400, {"error": "invalid device_id"})
+
+        if path == "/cn-api/lease":
+            platform = str(data.get("platform", "unknown")).strip()[:24]
+            label = str(data.get("label", "")).strip()[:64] or device_id
+            try:
+                port = lease_port(device_id, platform, label)
+            except RuntimeError as e:
+                return self._send_json(503, {"error": str(e)})
+            return self._send_json(200, {
+                "server_addr": SERVER_ADDR,
+                "server_port": SERVER_PORT,
+                "transport": "wss",
+                "frp_token": FRP_TOKEN,
+                "proxy_name": f"node_{port}",
+                "remote_port": port,
+                "bridge_port": port + BRIDGE_OFFSET,
+                "socks_user": SOCKS_USER,
+                "socks_pass": SOCKS_PASS,
+            })
+
+        if path == "/cn-api/release":
+            released = release_port(device_id)
+            return self._send_json(200, {"released": released})
+
+        return self._send_json(404, {"error": "not found"})
+
+
+if __name__ == "__main__":
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
