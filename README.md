@@ -16,17 +16,19 @@
 ---
 
 ## Структура проекта
-- `deploy/cn-node-registry/server.py` — лёгкий HTTP API реестра портов и версий (`127.0.0.1:8446` за nginx)
-- `deploy/publish-update.ps1` — сборка `CN-Exit.apk` / `cn-node-win.zip` и выкладка обновлений на VPS
+- `deploy/cn-node-registry/server.py` — лёгкий HTTP API реестра портов, версий и телеметрии логов (`127.0.0.1:8446` за nginx)
+- `deploy/publish-update.ps1` — сборка `CN-Exit.apk` / `cn-node-win.zip` и выкладка обновлений на VPS (поддерживает `-ForceWin`, `-ForceAndroid`)
+- `deploy/read-logs.ps1` — просмотр подробных логов подключённых устройств с VPS (`/cn-api/logs`)
 - `android/` — исходники Android-приложения (`MainActivity.java`, `NodeService.java`, `ApkProvider.java`, `build-apk.ps1`)
 - `node-pc/` — универсальная нода для Windows с автообновлением (`node.ps1`, `version.txt`, `build-node-win.ps1`)
 - `client-ru/` — клиентский запуск (`start.bat`, `run.ps1`)
 - `.env.example` — шаблон переменных окружения (реальные ключи и адреса хранятся в `.env`, который в `.gitignore`)
 
-## Удалённое обновление
-- **Windows-нода:** при старте и каждые 15 минут проверяет `GET /cn-api/version`; если вышла новая `win_version`, скачивает `cn-node-win-patch.zip` (~10 КБ), сверяет SHA-256 и перезапускается сама.
-- **Android-приложение:** при открытии проверяет `GET /cn-api/version`; если `android_version_code` новее, показывает кнопку **«Обновить»**, скачивает `CN-Exit.apk`, проверяет SHA-256 и запускает штатное обновление поверх текущей версии.
-- Чтобы выкатить обновление всем сразу: поднимите версию в `node-pc/version.txt` и `android/AndroidManifest.xml`, затем запустите `powershell -ExecutionPolicy Bypass -File deploy/publish-update.ps1`.
+## Удалённое обновление и телеметрия
+- **Windows-нода:** при старте и каждые 60 секунд проверяет `GET /cn-api/version`; если вышла новая `win_version` (или выставлен флаг `force_win` / `min_win_version`), скачивает `cn-node-win-patch.zip`, сверяет SHA-256 и перезапускается сама.
+- **Android-приложение:** при открытии и каждые 60 секунд в сервисе проверяет `GET /cn-api/version`; при `force_android` / `min_android_version_code` блокирует старую версию, скачивает `CN-Exit.apk`, проверяет SHA-256 и запускает обновление поверх текущей версии.
+- **Подробные логи с устройств:** обе платформы каждые 5 секунд отправляют в `POST /cn-api/logs` сетевые интерфейсы, маршруты, логи `xray`/`frpc` и ошибки (на сервере стоит ротация по 2 МБ на устройство). Смотреть логи: `powershell -ExecutionPolicy Bypass -File deploy/read-logs.ps1`.
+- Чтобы выкатить обновление всем сразу: поднимите версию в `node-pc/version.txt` и `android/AndroidManifest.xml`, затем запустите `powershell -ExecutionPolicy Bypass -File deploy/publish-update.ps1 -ForceWin -ForceAndroid`.
 
 ---
 

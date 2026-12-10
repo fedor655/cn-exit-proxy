@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Lightweight lease/port-allocation service for universal CN exit nodes."""
+"""Lightweight lease, version, and telemetry log service for universal CN exit nodes."""
 
 import json
 import os
@@ -9,11 +9,14 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("REGISTRY_PORT", "8446"))
 STATE_FILE = Path(os.environ.get("REGISTRY_STATE", "/var/lib/cn-node-registry/leases.json"))
 UPDATES_MANIFEST = Path(os.environ.get("UPDATES_MANIFEST", "/var/www/cn-updates/version.json"))
+LOG_DIR = Path(os.environ.get("NODE_LOG_DIR", "/var/log/cn-nodes"))
+MAX_LOG_BYTES = int(os.environ.get("NODE_LOG_MAX_BYTES", str(2 * 1024 * 1024)))
 
 POOL_START = int(os.environ.get("POOL_START", "11084"))
 POOL_END = int(os.environ.get("POOL_END", "11099"))
@@ -27,6 +30,7 @@ SOCKS_PASS = os.environ["POOL_SOCKS_PASS"]
 API_KEY = os.environ["POOL_API_KEY"]
 
 LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
 
 
 def get_listening_ports() -> set[int]:
@@ -68,7 +72,6 @@ def lease_port(device_id: str, platform: str, label: str) -> int:
         leases = load_leases()
         listening = get_listening_ports()
 
-        # Reuse existing port for this device if free or already held by it
         existing = leases.get(device_id)
         if existing:
             p = int(existing.get("port", 0))
@@ -88,7 +91,6 @@ def lease_port(device_id: str, platform: str, label: str) -> int:
                     save_leases(leases)
                     return p
 
-        # Find port not currently listening and not recently leased by another device
         busy_recent = {
             int(v["port"])
             for k, v in leases.items()
@@ -157,6 +159,49 @@ def list_online_nodes() -> list[dict]:
     return nodes
 
 
+def append_node_logs(device_id: str, platform: str, label: str, version: str, lines: list[str], client_ip: str) -> int:
+    safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", device_id)[:64]
+    if not safe_id:
+        return 0
+    ts = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+    formatted = []
+    for ln in lines[:200]:
+        s = str(ln).replace("\r", "").rstrip("\n")
+        if s:
+            formatted.append(f"[{ts}Z] [{platform}/{label}/v{version} {client_ip}] {s}\n")
+    if not formatted:
+        return 0
+    payload = "".join(formatted).encode("utf-8", errors="replace")
+
+    with LOG_LOCK:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = LOG_DIR / f"{safe_id}.log"
+        if log_path.exists() and log_path.stat().st_size + len(payload) > MAX_LOG_BYTES:
+            bak = LOG_DIR / f"{safe_id}.log.1"
+            if bak.exists():
+                bak.unlink()
+            log_path.rename(bak)
+        with open(log_path, "ab") as f:
+            f.write(payload)
+    return len(formatted)
+
+
+def read_node_logs(device_id: str | None, tail_n: int) -> dict:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    if device_id:
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", device_id)[:64]
+        p = LOG_DIR / f"{safe_id}.log"
+        if not p.exists():
+            return {"device_id": safe_id, "lines": []}
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        return {"device_id": safe_id, "lines": lines[-tail_n:]}
+    files = []
+    for p in sorted(LOG_DIR.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True):
+        st = p.stat()
+        files.append({"device_id": p.stem, "size": st.st_size, "mtime": int(st.st_mtime)})
+    return {"logs": files}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
@@ -175,16 +220,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._auth_ok():
             return self._send_json(401, {"error": "unauthorized"})
-        if self.path.rstrip("/") == "/cn-api/nodes":
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/")
+        if path == "/cn-api/nodes":
             return self._send_json(200, {"nodes": list_online_nodes()})
-        if self.path.rstrip("/") == "/cn-api/version":
+        if path == "/cn-api/version":
             if not UPDATES_MANIFEST.exists():
                 return self._send_json(200, {})
             try:
                 return self._send_json(200, json.loads(UPDATES_MANIFEST.read_text(encoding="utf-8")))
             except Exception:
                 return self._send_json(500, {"error": "invalid manifest"})
-        if self.path.rstrip("/") == "/cn-api/health":
+        if path == "/cn-api/logs":
+            qs = parse_qs(parsed.query)
+            dev = qs.get("device_id", [None])[0]
+            tail_n = min(max(int(qs.get("tail", ["200"])[0] or "200"), 1), 2000)
+            return self._send_json(200, read_node_logs(dev, tail_n))
+        if path == "/cn-api/health":
             return self._send_json(200, {"ok": True})
         return self._send_json(404, {"error": "not found"})
 
@@ -192,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth_ok():
             return self._send_json(401, {"error": "unauthorized"})
         length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(min(length, 8192)) if length > 0 else b"{}"
+        raw = self.rfile.read(min(length, 262144)) if length > 0 else b"{}"
         try:
             data = json.loads(raw.decode("utf-8") or "{}")
         except Exception:
@@ -221,6 +273,17 @@ class Handler(BaseHTTPRequestHandler):
                 "socks_user": SOCKS_USER,
                 "socks_pass": SOCKS_PASS,
             })
+
+        if path == "/cn-api/logs":
+            platform = str(data.get("platform", "unknown")).strip()[:24]
+            label = str(data.get("label", "")).strip()[:64] or device_id
+            version = str(data.get("version", "")).strip()[:24]
+            lines = data.get("lines") or []
+            if not isinstance(lines, list):
+                return self._send_json(400, {"error": "lines must be list"})
+            client_ip = self.headers.get("X-Real-IP") or self.client_address[0]
+            saved = append_node_logs(device_id, platform, label, version, lines, client_ip)
+            return self._send_json(200, {"saved": saved})
 
         if path == "/cn-api/release":
             released = release_port(device_id)

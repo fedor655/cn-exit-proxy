@@ -22,14 +22,11 @@ import android.widget.LinearLayout;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 
 public class MainActivity extends Activity {
@@ -43,11 +40,16 @@ public class MainActivity extends Activity {
     private String pendingApkUrl;
     private String pendingApkSha256;
     private String pendingVersionName;
+    private boolean forceUpdateRequired = false;
     private volatile boolean downloadingUpdate = false;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (NodeService.ACTION_UPDATE_INFO.equals(intent.getAction())) {
+                applyManifest(NodeService.getLatestVersionManifest());
+                return;
+            }
             String st = intent.getStringExtra(NodeService.EXTRA_STATE);
             if (st != null) {
                 applyState(st);
@@ -58,6 +60,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LogReporter.log(this, "MainActivity onCreate v" + BuildConfig.VERSION_NAME);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.parseColor("#0D1117"));
@@ -83,7 +86,7 @@ public class MainActivity extends Activity {
         updBg.setStroke(dp(1), Color.parseColor("#30363D"));
         updBg.setCornerRadius(dp(22));
         updateButton.setBackground(updBg);
-        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(dp(220), dp(44));
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(dp(240), dp(46));
         ulp.topMargin = dp(18);
         centerBox.addView(updateButton, ulp);
 
@@ -101,13 +104,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
-        IntentFilter filter = new IntentFilter(NodeService.ACTION_STATE);
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(NodeService.ACTION_STATE);
+        filter.addAction(NodeService.ACTION_UPDATE_INFO);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(stateReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(stateReceiver, filter);
         }
         applyState(NodeService.getState());
+        applyManifest(NodeService.getLatestVersionManifest());
         checkUpdateAsync();
     }
 
@@ -121,13 +127,19 @@ public class MainActivity extends Activity {
     }
 
     private void onNodeButtonClick() {
+        if (forceUpdateRequired) {
+            onUpdateClick();
+            return;
+        }
         if (NodeService.STATE_ACTIVE.equals(currentState) || NodeService.STATE_CONNECTING.equals(currentState)) {
+            LogReporter.log(this, "User tapped Stop");
             Intent stopIntent = new Intent(this, NodeService.class);
             stopIntent.setAction(NodeService.ACTION_STOP);
             startService(stopIntent);
             applyState(NodeService.STATE_IDLE);
             return;
         }
+        LogReporter.log(this, "User tapped Become Node");
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
@@ -159,7 +171,10 @@ public class MainActivity extends Activity {
         currentState = state;
         int color;
         String text;
-        if (NodeService.STATE_ACTIVE.equals(state)) {
+        if (NodeService.STATE_UPDATE_REQUIRED.equals(state) || forceUpdateRequired) {
+            color = Color.parseColor("#DC2626");
+            text = "Обновить (v" + (pendingVersionName != null ? pendingVersionName : "…") + ")";
+        } else if (NodeService.STATE_ACTIVE.equals(state)) {
             color = Color.parseColor("#16A34A");
             text = "Нода активна";
         } else if (NodeService.STATE_CONNECTING.equals(state)) {
@@ -182,44 +197,42 @@ public class MainActivity extends Activity {
     private void checkUpdateAsync() {
         new Thread(() -> {
             try {
-                URL url = new URL(BuildConfig.API_URL + "/version");
-                HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(6000);
-                conn.setReadTimeout(6000);
-                conn.setRequestProperty("X-Api-Key", BuildConfig.API_KEY);
-                if (conn.getResponseCode() != 200) {
-                    conn.disconnect();
-                    return;
+                JSONObject m = NodeService.fetchVersionManifest();
+                if (m != null) {
+                    runOnUiThread(() -> applyManifest(m));
                 }
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                    String line;
-                    while ((line = br.readLine()) != null) {
-                        sb.append(line);
-                    }
-                }
-                conn.disconnect();
-                JSONObject m = new JSONObject(sb.toString());
-                int remoteCode = m.optInt("android_version_code", 0);
-                String apkUrl = m.optString("android_url", "");
-                String sha = m.optString("android_sha256", "");
-                String vName = m.optString("android_version_name", "");
-                if (remoteCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty() && !sha.isEmpty()) {
-                    pendingApkUrl = apkUrl;
-                    pendingApkSha256 = sha;
-                    pendingVersionName = vName;
-                    runOnUiThread(() -> {
-                        if (!downloadingUpdate) {
-                            updateButton.setText("Обновить (v" + vName + ")");
-                            updateButton.setVisibility(View.VISIBLE);
-                        }
-                    });
-                }
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                LogReporter.log(this, "UI version check failed: " + e.getMessage());
+                LogReporter.flushAsync(this);
             }
         }, "cn-upd-check").start();
+    }
+
+    private void applyManifest(JSONObject m) {
+        if (m == null) {
+            return;
+        }
+        int remoteCode = m.optInt("android_version_code", 0);
+        String apkUrl = m.optString("android_url", "");
+        String sha = m.optString("android_sha256", "");
+        String vName = m.optString("android_version_name", "");
+        if (remoteCode > BuildConfig.VERSION_CODE && !apkUrl.isEmpty() && !sha.isEmpty()) {
+            pendingApkUrl = apkUrl;
+            pendingApkSha256 = sha;
+            pendingVersionName = vName;
+            forceUpdateRequired = NodeService.isForceUpdateRequired(m);
+            if (forceUpdateRequired) {
+                applyState(NodeService.STATE_UPDATE_REQUIRED);
+                updateButton.setVisibility(View.GONE);
+                if (!downloadingUpdate && Build.VERSION.SDK_INT >= 26
+                        && getPackageManager().canRequestPackageInstalls()) {
+                    downloadAndInstallUpdate();
+                }
+            } else if (!downloadingUpdate) {
+                updateButton.setText("Обновить (v" + vName + ")");
+                updateButton.setVisibility(View.VISIBLE);
+            }
+        }
     }
 
     private void onUpdateClick() {
@@ -246,7 +259,12 @@ public class MainActivity extends Activity {
 
     private void downloadAndInstallUpdate() {
         downloadingUpdate = true;
-        updateButton.setText("Загрузка…");
+        if (forceUpdateRequired) {
+            nodeButton.setText("Загрузка…");
+        } else {
+            updateButton.setText("Загрузка…");
+        }
+        LogReporter.log(this, "Downloading APK update from " + pendingApkUrl);
         new Thread(() -> {
             try {
                 URL url = new URL(pendingApkUrl);
@@ -284,19 +302,27 @@ public class MainActivity extends Activity {
                 if (!tmp.renameTo(outApk)) {
                     throw new IllegalStateException("Rename failed");
                 }
+                LogReporter.log(this, "Update APK verified OK, launching installer");
+                LogReporter.flushNow();
                 runOnUiThread(() -> {
                     downloadingUpdate = false;
-                    updateButton.setText("Обновить (v" + pendingVersionName + ")");
+                    applyState(currentState);
                     Uri apkUri = Uri.parse("content://ru.cnexit.node.provider/update.apk");
                     Intent installIntent = new Intent(Intent.ACTION_INSTALL_PACKAGE);
                     installIntent.setData(apkUri);
                     installIntent.setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(installIntent);
                 });
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                LogReporter.log(this, "Update download failed: " + e.getMessage());
+                LogReporter.flushAsync(this);
                 runOnUiThread(() -> {
                     downloadingUpdate = false;
-                    updateButton.setText("Ошибка · Повторить");
+                    if (forceUpdateRequired) {
+                        nodeButton.setText("Ошибка · Повторить");
+                    } else {
+                        updateButton.setText("Ошибка · Повторить");
+                    }
                 });
             }
         }, "cn-upd-dl").start();

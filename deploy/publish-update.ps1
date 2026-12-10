@@ -1,3 +1,10 @@
+param(
+  [switch]$ForceWin,
+  [switch]$ForceAndroid,
+  [string]$MinWinVersion = '',
+  [int]$MinAndroidCode = 0
+)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $envFile = Join-Path $root '.env'
@@ -42,13 +49,17 @@ $winSha = (Get-FileHash -Path $winPatch -Algorithm SHA256).Hash.ToLowerInvariant
 $apkSha = (Get-FileHash -Path $apkPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
 $versionObj = [ordered]@{
-  win_version          = $winVer
-  win_url              = "$updatesBase/cn-node-win-patch.zip"
-  win_sha256           = $winSha
-  android_version_code = $andCode
-  android_version_name = $andName
-  android_url          = "$updatesBase/CN-Exit.apk"
-  android_sha256       = $apkSha
+  win_version              = $winVer
+  win_url                  = "$updatesBase/cn-node-win-patch.zip"
+  win_sha256               = $winSha
+  force_win                = [bool]$ForceWin
+  min_win_version          = if ($MinWinVersion) { $MinWinVersion } else { $winVer }
+  android_version_code     = $andCode
+  android_version_name     = $andName
+  android_url              = "$updatesBase/CN-Exit.apk"
+  android_sha256           = $apkSha
+  force_android            = [bool]$ForceAndroid
+  min_android_version_code = if ($MinAndroidCode -gt 0) { $MinAndroidCode } else { $andCode }
 }
 $verJsonPath = Join-Path $outDir 'version.json'
 [IO.File]::WriteAllText($verJsonPath, ($versionObj | ConvertTo-Json -Depth 5), [System.Text.UTF8Encoding]::new($false))

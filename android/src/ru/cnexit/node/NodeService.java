@@ -6,8 +6,10 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
@@ -20,25 +22,31 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
-import java.util.UUID;
+import java.util.Collections;
+import java.util.Enumeration;
 
 public class NodeService extends Service {
     public static final String ACTION_START = "ru.cnexit.node.START";
     public static final String ACTION_STOP = "ru.cnexit.node.STOP";
     public static final String ACTION_STATE = "ru.cnexit.node.STATE";
+    public static final String ACTION_UPDATE_INFO = "ru.cnexit.node.UPDATE_INFO";
     public static final String EXTRA_STATE = "state";
 
     public static final String STATE_IDLE = "IDLE";
     public static final String STATE_CONNECTING = "CONNECTING";
     public static final String STATE_ACTIVE = "ACTIVE";
     public static final String STATE_ERROR = "ERROR";
+    public static final String STATE_UPDATE_REQUIRED = "UPDATE_REQUIRED";
 
     private static final String CHANNEL_ID = "cn_exit_node";
     private static final int NOTIF_ID = 1001;
 
     private static volatile String currentState = STATE_IDLE;
+    private static volatile JSONObject latestVersionManifest = null;
 
     private volatile boolean running = false;
     private Process frpProcess;
@@ -49,6 +57,37 @@ public class NodeService extends Service {
         return currentState;
     }
 
+    public static JSONObject getLatestVersionManifest() {
+        return latestVersionManifest;
+    }
+
+    public static boolean isForceUpdateRequired(JSONObject m) {
+        if (m == null) {
+            return false;
+        }
+        int remoteCode = m.optInt("android_version_code", 0);
+        if (remoteCode <= BuildConfig.VERSION_CODE) {
+            return false;
+        }
+        boolean forced = m.optBoolean("force_android", false);
+        int minCode = m.optInt("min_android_version_code", 0);
+        return forced || BuildConfig.VERSION_CODE < minCode;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            LogReporter.log(this, "UNCAUGHT in " + t.getName() + ": " + e);
+            LogReporter.flushNow();
+            if (prev != null) {
+                prev.uncaughtException(t, e);
+            }
+        });
+        LogReporter.log(this, "Service onCreate SDK=" + Build.VERSION.SDK_INT + " Model=" + Build.MODEL);
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -57,6 +96,7 @@ public class NodeService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
+        LogReporter.log(this, "onStartCommand action=" + action + " flags=" + flags);
         if (ACTION_STOP.equals(action)) {
             stopNode();
             stopSelf();
@@ -67,7 +107,15 @@ public class NodeService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        LogReporter.log(this, "onTaskRemoved (app swiped from recents), running=" + running);
+        LogReporter.flushAsync(this);
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onDestroy() {
+        LogReporter.log(this, "Service onDestroy");
         stopNode();
         super.onDestroy();
     }
@@ -84,7 +132,9 @@ public class NodeService extends Service {
             return;
         }
         running = true;
+        LogReporter.startPeriodicFlush(this);
         acquireWakeLock();
+        logDeviceEnvironment();
         updateState(STATE_CONNECTING);
 
         workerThread = new Thread(this::runLoop, "cn-node-worker");
@@ -99,32 +149,65 @@ public class NodeService extends Service {
             p.destroyForcibly();
         }
         releaseWakeLock();
-        updateState(STATE_IDLE);
+        if (!STATE_UPDATE_REQUIRED.equals(currentState)) {
+            updateState(STATE_IDLE);
+        }
         new Thread(this::releaseLeaseQuietly, "cn-node-release").start();
+        LogReporter.stopPeriodicFlush();
         stopForeground(STOP_FOREGROUND_REMOVE);
     }
 
     private void runLoop() {
-        String deviceId = getOrCreateDeviceId();
+        String deviceId = LogReporter.getDeviceId(this);
         String binPath = getApplicationInfo().nativeLibraryDir + "/libfrpc.so";
+        long lastVersionCheckMs = 0;
 
         while (running) {
             try {
+                long now = System.currentTimeMillis();
+                if (now - lastVersionCheckMs >= 60_000) {
+                    lastVersionCheckMs = now;
+                    if (checkVersionAndAbortIfForced()) {
+                        return;
+                    }
+                }
+
                 updateState(STATE_CONNECTING);
                 updateNotification("Подключение…");
+                logDeviceEnvironment();
 
+                long t0 = System.currentTimeMillis();
                 JSONObject lease = requestLease(deviceId);
-                File cfgFile = writeFrpConfig(lease);
+                long dt = System.currentTimeMillis() - t0;
+                LogReporter.log(this, "Lease OK in " + dt + "ms: proxy=" + lease.optString("proxy_name")
+                        + " port=" + lease.optInt("remote_port"));
 
+                File cfgFile = writeFrpConfig(lease);
                 ProcessBuilder pb = new ProcessBuilder(binPath, "-c", cfgFile.getAbsolutePath());
                 pb.redirectErrorStream(true);
                 Process p = pb.start();
                 frpProcess = p;
 
+                Thread watchdog = new Thread(() -> {
+                    while (running && frpProcess == p) {
+                        try {
+                            Thread.sleep(60_000);
+                            if (running && frpProcess == p && checkVersionAndAbortIfForced()) {
+                                p.destroyForcibly();
+                                return;
+                            }
+                        } catch (InterruptedException ignored) {
+                            return;
+                        }
+                    }
+                }, "cn-ver-watchdog");
+                watchdog.start();
+
                 try (BufferedReader br = new BufferedReader(
                         new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while (running && (line = br.readLine()) != null) {
+                        LogReporter.log(this, "[frpc] " + line);
                         if (line.contains("start proxy success")) {
                             updateState(STATE_ACTIVE);
                             updateNotification("Нода активна");
@@ -136,8 +219,11 @@ public class NodeService extends Service {
                         }
                     }
                 }
-                p.waitFor();
-            } catch (Exception ignored) {
+                int rc = p.waitFor();
+                watchdog.interrupt();
+                LogReporter.log(this, "frpc exited rc=" + rc);
+            } catch (Exception e) {
+                LogReporter.log(this, "Worker error: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 if (running) {
                     updateState(STATE_ERROR);
                     updateNotification("Повтор через 5 сек…");
@@ -160,6 +246,93 @@ public class NodeService extends Service {
         }
     }
 
+    private boolean checkVersionAndAbortIfForced() {
+        try {
+            JSONObject m = fetchVersionManifest();
+            if (m != null) {
+                latestVersionManifest = m;
+                Intent upd = new Intent(ACTION_UPDATE_INFO);
+                upd.setPackage(getPackageName());
+                sendBroadcast(upd);
+                if (isForceUpdateRequired(m)) {
+                    LogReporter.log(this, "FORCE UPDATE REQUIRED: local=" + BuildConfig.VERSION_CODE
+                            + " remote=" + m.optInt("android_version_code"));
+                    running = false;
+                    updateState(STATE_UPDATE_REQUIRED);
+                    updateNotification("Требуется обновление приложения");
+                    LogReporter.flushNow();
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            LogReporter.log(this, "Version check error: " + e.getMessage());
+        }
+        return false;
+    }
+
+    public static JSONObject fetchVersionManifest() throws Exception {
+        URL url = new URL(BuildConfig.API_URL + "/version");
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(6000);
+        conn.setReadTimeout(6000);
+        conn.setRequestProperty("X-Api-Key", BuildConfig.API_KEY);
+        int code = conn.getResponseCode();
+        if (code != 200) {
+            conn.disconnect();
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                sb.append(line);
+            }
+        } finally {
+            conn.disconnect();
+        }
+        return new JSONObject(sb.toString());
+    }
+
+    private void logDeviceEnvironment() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            boolean ignoringBat = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            String netDesc = "none";
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                NetworkCapabilities nc = active != null ? cm.getNetworkCapabilities(active) : null;
+                if (nc != null) {
+                    netDesc = "wifi=" + nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            + ",cell=" + nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                            + ",vpn=" + nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                            + ",valid=" + nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                }
+            }
+            StringBuilder ifaces = new StringBuilder();
+            Enumeration<NetworkInterface> nis = NetworkInterface.getNetworkInterfaces();
+            if (nis != null) {
+                for (NetworkInterface ni : Collections.list(nis)) {
+                    if (!ni.isUp() || ni.isLoopback()) {
+                        continue;
+                    }
+                    for (InetAddress addr : Collections.list(ni.getInetAddresses())) {
+                        String host = addr.getHostAddress();
+                        if (host != null && !host.contains(":")) {
+                            if (ifaces.length() > 0) ifaces.append(", ");
+                            ifaces.append(ni.getName()).append("=").append(host);
+                        }
+                    }
+                }
+            }
+            LogReporter.log(this, "Env: batIgnore=" + ignoringBat + " net=[" + netDesc + "] ifaces=[" + ifaces + "]");
+        } catch (Exception e) {
+            LogReporter.log(this, "Env probe err: " + e.getMessage());
+        }
+    }
+
     private JSONObject requestLease(String deviceId) throws Exception {
         URL url = new URL(BuildConfig.API_URL + "/lease");
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -173,7 +346,7 @@ public class NodeService extends Service {
         JSONObject req = new JSONObject();
         req.put("device_id", deviceId);
         req.put("platform", "android");
-        req.put("label", Build.MODEL != null ? Build.MODEL : "Android");
+        req.put("label", Build.MANUFACTURER + " " + Build.MODEL);
 
         byte[] payload = req.toString().getBytes(StandardCharsets.UTF_8);
         try (OutputStream os = conn.getOutputStream()) {
@@ -207,7 +380,7 @@ public class NodeService extends Service {
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("X-Api-Key", BuildConfig.API_KEY);
             JSONObject req = new JSONObject();
-            req.put("device_id", getOrCreateDeviceId());
+            req.put("device_id", LogReporter.getDeviceId(this));
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(req.toString().getBytes(StandardCharsets.UTF_8));
             }
@@ -244,16 +417,6 @@ public class NodeService extends Service {
         return out;
     }
 
-    private String getOrCreateDeviceId() {
-        SharedPreferences prefs = getSharedPreferences("cn_exit_prefs", MODE_PRIVATE);
-        String id = prefs.getString("device_id", null);
-        if (id == null || id.isEmpty()) {
-            id = "and-" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-            prefs.edit().putString("device_id", id).apply();
-        }
-        return id;
-    }
-
     private void updateState(String state) {
         currentState = state;
         Intent i = new Intent(ACTION_STATE);
@@ -275,7 +438,7 @@ public class NodeService extends Service {
 
     private void updateNotification(String text) {
         NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null && running) {
+        if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(text));
         }
     }

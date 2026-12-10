@@ -3,6 +3,7 @@ $dir = $PSScriptRoot
 $cfgFile = Join-Path $dir 'node-config.json'
 if (-not (Test-Path $cfgFile)) { throw "Missing node-config.json in $dir" }
 $nodeCfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+$apiUrl = $nodeCfg.api_url.TrimEnd('/')
 
 $verFile = Join-Path $dir 'version.txt'
 $localVerStr = if (Test-Path $verFile) { (Get-Content $verFile -Raw).Trim() } else { '0.0.0' }
@@ -20,6 +21,65 @@ if (Test-Path $idFile) {
 
 $xrayExe = Join-Path $dir 'xray.exe'
 $frpcExe = Join-Path $dir 'frpc.exe'
+$xrayOutLog = Join-Path $stateDir 'xray.out.log'
+$xrayErrLog = Join-Path $stateDir 'xray.err.log'
+$frpcOutLog = Join-Path $stateDir 'frpc.out.log'
+$frpcErrLog = Join-Path $stateDir 'frpc.err.log'
+
+$script:LogQueue = New-Object 'System.Collections.Generic.List[string]'
+
+function Add-NodeLog {
+  param([string]$Message)
+  $ts = (Get-Date).ToUniversalTime().ToString('HH:mm:ss')
+  $script:LogQueue.Add("[$ts] $Message")
+}
+
+function Flush-NodeLogs {
+  if ($script:LogQueue.Count -eq 0) { return }
+  $batch = $script:LogQueue.ToArray()
+  try {
+    $payload = @{
+      device_id = $deviceId
+      platform  = 'windows'
+      label     = $env:COMPUTERNAME
+      version   = $localVerStr
+      lines     = $batch
+    } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Method Post -Uri "$apiUrl/logs" `
+      -Headers @{ 'X-Api-Key' = $nodeCfg.api_key } `
+      -ContentType 'application/json; charset=utf-8' `
+      -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) `
+      -TimeoutSec 6 | Out-Null
+    $script:LogQueue.Clear()
+  } catch {
+    if ($script:LogQueue.Count -gt 600) {
+      $script:LogQueue.RemoveRange(0, $script:LogQueue.Count - 400)
+    }
+  }
+}
+
+function Read-NewFileLines {
+  param([string]$Path, [ref]$Offset, [string]$Prefix)
+  if (-not (Test-Path $Path)) { return }
+  try {
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+      if ($fs.Length -lt $Offset.Value) { $Offset.Value = 0 }
+      if ($fs.Length -gt $Offset.Value) {
+        $fs.Seek($Offset.Value, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
+        $text = $sr.ReadToEnd()
+        $Offset.Value = $fs.Position
+        foreach ($ln in ($text -split "`r?`n")) {
+          if ($ln.Trim()) { Add-NodeLog "$Prefix $ln" }
+        }
+      }
+    } finally {
+      $fs.Dispose()
+    }
+  } catch {
+  }
+}
 
 function Stop-OwnProcesses {
   Get-CimInstance Win32_Process -Filter "Name='xray.exe' OR Name='frpc.exe'" -ErrorAction SilentlyContinue |
@@ -29,9 +89,14 @@ function Stop-OwnProcesses {
 
 function Test-UpdateAvailable {
   try {
-    $m = Invoke-RestMethod -Method Get -Uri ($nodeCfg.api_url.TrimEnd('/') + '/version') `
+    $m = Invoke-RestMethod -Method Get -Uri "$apiUrl/version" `
       -Headers @{ 'X-Api-Key' = $nodeCfg.api_key } -TimeoutSec 8
-    if ($m.win_version -and ([version]$m.win_version -gt $localVer) -and $m.win_url -and $m.win_sha256) {
+    if (-not $m.win_version -or -not $m.win_url -or -not $m.win_sha256) { return $null }
+    $remoteVer = [version]$m.win_version
+    $isNewer = $remoteVer -gt $localVer
+    $isForced = ($m.force_win -eq $true) -and ($remoteVer -ne $localVer)
+    $belowMin = $m.min_win_version -and ([version]$m.min_win_version -gt $localVer)
+    if ($isNewer -or $isForced -or $belowMin) {
       return $m
     }
   } catch {
@@ -43,7 +108,11 @@ function Invoke-SelfUpdate {
   $m = Test-UpdateAvailable
   if (-not $m) { return $false }
 
-  Write-Host ("Updating node from {0} to {1}..." -f $localVerStr, $m.win_version)
+  $msg = "Updating node from {0} to {1} (force={2})..." -f $localVerStr, $m.win_version, $m.force_win
+  Write-Host $msg
+  Add-NodeLog $msg
+  Flush-NodeLogs
+
   $tmpZip = Join-Path $stateDir 'update.zip'
   $tmpExt = Join-Path $stateDir 'update_extract'
   if (Test-Path $tmpExt) { Remove-Item -Recurse -Force $tmpExt }
@@ -52,6 +121,8 @@ function Invoke-SelfUpdate {
   $actualHash = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($actualHash -ne $m.win_sha256.ToLowerInvariant()) {
     Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+    Add-NodeLog "Update SHA256 mismatch: $actualHash"
+    Flush-NodeLogs
     throw "Update SHA256 mismatch: $actualHash"
   }
 
@@ -62,12 +133,17 @@ function Invoke-SelfUpdate {
   }
   Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $tmpExt -ErrorAction SilentlyContinue
+  Add-NodeLog ("Updated to {0}, restarting" -f $m.win_version)
+  Flush-NodeLogs
   Write-Host ("Updated to {0}, restarting..." -f $m.win_version)
   return $true
 }
 
 function Write-XrayConfig {
   param([int]$ListenPort, [string]$SocksUser, [string]$SocksPass)
+
+  $upAdapters = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { "$($_.Name) ($($_.InterfaceDescription))" }
+  Add-NodeLog ("Up adapters: " + ($upAdapters -join '; '))
 
   $excludeRegex = 'SCVPN|sing-tun|Wintun|WireGuard|Tailscale|Radmin|VMware|VirtualBox|Hyper-V|vEthernet|Sangfor|EasyConnect|ZeroTier|Loopback|TAP-|TUN'
   $physRoute = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue |
@@ -86,6 +162,7 @@ function Write-XrayConfig {
 
   $campusRoute = Find-NetRoute -RemoteIPAddress '10.24.1.200' -ErrorAction SilentlyContinue | Select-Object -First 1
   $campusRouteAlias = $campusRoute.InterfaceAlias
+  Add-NodeLog ("Find-NetRoute 10.24.1.200 -> alias=$campusRouteAlias prefix=$($campusRoute.DestinationPrefix) nexthop=$($campusRoute.NextHop)")
 
   $physSockopt = if ($physRoute) { @{ interface = $physRoute; domainStrategy = "UseIPv4" } } else { @{ domainStrategy = "UseIPv4" } }
   if ($campusRouteAlias -and ($campusRouteAlias -notmatch 'SCVPN|sing-tun')) {
@@ -99,7 +176,7 @@ function Write-XrayConfig {
   }
 
   $cfg = [ordered]@{
-    log = @{ loglevel = "warning" }
+    log = @{ loglevel = "info" }
     dns = @{
       hosts = @{ "smbu.yuanwuzhi.io" = "10.24.1.200" }
       servers = @("https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query")
@@ -132,7 +209,9 @@ function Write-XrayConfig {
 
   $xrayJsonPath = Join-Path $dir 'xray.json'
   [IO.File]::WriteAllText($xrayJsonPath, ($cfg | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
-  Write-Host ("Physical NIC: {0} | Campus route: {1} | Local Port: {2}" -f $physRoute, $campusDesc, $ListenPort)
+  $msg = "Physical NIC: {0} | Campus route: {1} | Local Port: {2}" -f $physRoute, $campusDesc, $ListenPort
+  Write-Host $msg
+  Add-NodeLog $msg
 }
 
 Write-Host '============================================'
@@ -141,6 +220,8 @@ Write-Host ' Keep this window open (you can minimize it)'
 Write-Host ' Press Ctrl+C to stop.'
 Write-Host '============================================'
 
+Add-NodeLog ("Node starting v{0} on {1} ({2})" -f $localVerStr, $env:COMPUTERNAME, [System.Environment]::OSVersion.VersionString)
+
 try {
   while ($true) {
     Stop-OwnProcesses
@@ -148,6 +229,7 @@ try {
       if (Invoke-SelfUpdate) { exit 42 }
     } catch {
       Write-Host ("Update check skipped: {0}" -f $_.Exception.Message)
+      Add-NodeLog ("Update check error: {0}" -f $_.Exception.Message)
     }
 
     try {
@@ -157,7 +239,7 @@ try {
         label     = $env:COMPUTERNAME
       } | ConvertTo-Json -Compress
 
-      $lease = Invoke-RestMethod -Method Post -Uri ($nodeCfg.api_url.TrimEnd('/') + '/lease') `
+      $lease = Invoke-RestMethod -Method Post -Uri "$apiUrl/lease" `
         -Headers @{ 'X-Api-Key' = $nodeCfg.api_key } `
         -ContentType 'application/json' `
         -Body $body `
@@ -166,12 +248,15 @@ try {
       $remotePort = [int]$lease.remote_port
       $localSocksPort = 28800 + ($remotePort - 11080)
 
+      Add-NodeLog ("Lease granted: {0} remote_port={1} bridge_port={2}" -f $lease.proxy_name, $remotePort, $lease.bridge_port)
       Write-XrayConfig -ListenPort $localSocksPort -SocksUser $lease.socks_user -SocksPass $lease.socks_pass
 
       $frpcToml = @"
 serverAddr = "$($lease.server_addr)"
 serverPort = $($lease.server_port)
 loginFailExit = false
+log.level = "info"
+log.disablePrintColor = true
 
 [auth]
 method = "token"
@@ -191,24 +276,45 @@ remotePort = $remotePort
       [IO.File]::WriteAllText($frpcPath, $frpcToml, [System.Text.UTF8Encoding]::new($false))
 
       Write-Host ("Leased slot: {0} (remote port {1})" -f $lease.proxy_name, $remotePort)
-      Start-Process -FilePath $xrayExe -ArgumentList 'run', '-c', "`"$(Join-Path $dir 'xray.json')`"" -WindowStyle Hidden
+      Remove-Item -Force $xrayOutLog, $xrayErrLog, $frpcOutLog, $frpcErrLog -ErrorAction SilentlyContinue
+
+      Start-Process -FilePath $xrayExe -ArgumentList 'run', '-c', "`"$(Join-Path $dir 'xray.json')`"" `
+        -RedirectStandardOutput $xrayOutLog -RedirectStandardError $xrayErrLog -WindowStyle Hidden
       Start-Sleep -Seconds 1
 
-      $frpcProc = Start-Process -FilePath $frpcExe -ArgumentList '-c', "`"$frpcPath`"" -NoNewWindow -PassThru
-      $lastCheck = Get-Date
+      $frpcProc = Start-Process -FilePath $frpcExe -ArgumentList '-c', "`"$frpcPath`"" `
+        -RedirectStandardOutput $frpcOutLog -RedirectStandardError $frpcErrLog -WindowStyle Hidden -PassThru
+
+      [long]$xo = 0; [long]$xe = 0; [long]$fo = 0; [long]$fe = 0
+      $lastUpdateCheck = Get-Date
       while (-not $frpcProc.HasExited) {
-        Start-Sleep -Seconds 10
-        if (((Get-Date) - $lastCheck).TotalMinutes -ge 15) {
-          $lastCheck = Get-Date
+        Start-Sleep -Seconds 5
+        Read-NewFileLines -Path $xrayOutLog -Offset ([ref]$xo) -Prefix '[xray]'
+        Read-NewFileLines -Path $xrayErrLog -Offset ([ref]$xe) -Prefix '[xray-err]'
+        Read-NewFileLines -Path $frpcOutLog -Offset ([ref]$fo) -Prefix '[frpc]'
+        Read-NewFileLines -Path $frpcErrLog -Offset ([ref]$fe) -Prefix '[frpc-err]'
+        Flush-NodeLogs
+
+        if (((Get-Date) - $lastUpdateCheck).TotalSeconds -ge 60) {
+          $lastUpdateCheck = Get-Date
           if (Test-UpdateAvailable) {
-            Write-Host 'New version detected while running; applying update...'
+            Write-Host 'New update detected while running; applying...'
+            Add-NodeLog 'New update detected while running; stopping frpc to apply'
             if (-not $frpcProc.HasExited) { Stop-Process -Id $frpcProc.Id -Force -ErrorAction SilentlyContinue }
             if (Invoke-SelfUpdate) { exit 42 }
           }
         }
       }
+      Read-NewFileLines -Path $xrayOutLog -Offset ([ref]$xo) -Prefix '[xray]'
+      Read-NewFileLines -Path $xrayErrLog -Offset ([ref]$xe) -Prefix '[xray-err]'
+      Read-NewFileLines -Path $frpcOutLog -Offset ([ref]$fo) -Prefix '[frpc]'
+      Read-NewFileLines -Path $frpcErrLog -Offset ([ref]$fe) -Prefix '[frpc-err]'
+      Add-NodeLog ("frpc exited with code {0}" -f $frpcProc.ExitCode)
+      Flush-NodeLogs
     } catch {
       Write-Host ("Error: {0}" -f $_.Exception.Message)
+      Add-NodeLog ("Loop error: {0}" -f $_.Exception.Message)
+      Flush-NodeLogs
     } finally {
       Stop-OwnProcesses
     }
@@ -217,5 +323,7 @@ remotePort = $remotePort
     Start-Sleep -Seconds 5
   }
 } finally {
+  Add-NodeLog 'Node stopping (finally)'
+  Flush-NodeLogs
   Stop-OwnProcesses
 }
