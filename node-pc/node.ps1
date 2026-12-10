@@ -41,11 +41,20 @@ function Write-XrayConfig {
     $physRoute = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.Name -notmatch $excludeRegex -and $_.InterfaceDescription -notmatch $excludeRegex } | Select-Object -First 1).Name
   }
 
-  $campusIf = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.Name -match 'Sangfor|EasyConnect' -or $_.InterfaceDescription -match 'Sangfor|EasyConnect') } | Select-Object -First 1).Name
-  if (-not $campusIf) { $campusIf = $physRoute }
+  $campusRoute = Find-NetRoute -RemoteIPAddress '10.24.1.200' -ErrorAction SilentlyContinue | Select-Object -First 1
+  $campusRouteAlias = $campusRoute.InterfaceAlias
 
   $physSockopt = if ($physRoute) { @{ interface = $physRoute; domainStrategy = "UseIPv4" } } else { @{ domainStrategy = "UseIPv4" } }
-  $campusSockopt = if ($campusIf) { @{ interface = $campusIf; domainStrategy = "UseIPv4" } } else { @{ domainStrategy = "UseIPv4" } }
+  if ($campusRouteAlias -and ($campusRouteAlias -notmatch 'SCVPN|sing-tun')) {
+    # Windows already routes 10.24.1.200 directly (e.g. EasyConnect/aTrust or campus Wi-Fi) -> do not override!
+    $campusSockopt = @{ domainStrategy = "UseIPv4" }
+    $campusDesc = "OS-Route ($campusRouteAlias)"
+  } else {
+    $campusIf = (Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ($_.Name -match 'Sangfor|EasyConnect|aTrust|TAP-' -or $_.InterfaceDescription -match 'Sangfor|EasyConnect|aTrust|TAP-|SSL VPN') } | Select-Object -First 1).Name
+    if (-not $campusIf) { $campusIf = $physRoute }
+    $campusSockopt = if ($campusIf) { @{ interface = $campusIf; domainStrategy = "UseIPv4" } } else { @{ domainStrategy = "UseIPv4" } }
+    $campusDesc = $campusIf
+  }
 
   $cfg = [ordered]@{
     log = @{ loglevel = "warning" }
@@ -81,7 +90,7 @@ function Write-XrayConfig {
 
   $xrayJsonPath = Join-Path $dir 'xray.json'
   [IO.File]::WriteAllText($xrayJsonPath, ($cfg | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
-  Write-Host ("Physical NIC: {0} | Campus NIC: {1} | Local Port: {2}" -f $physRoute, $campusIf, $ListenPort)
+  Write-Host ("Physical NIC: {0} | Campus route: {1} | Local Port: {2}" -f $physRoute, $campusDesc, $ListenPort)
 }
 
 Write-Host '============================================'
