@@ -32,9 +32,38 @@ public final class BuildConfig {
 "@
 [IO.File]::WriteAllText($buildCfgPath, $buildCfg, [System.Text.UTF8Encoding]::new($false))
 
-$sdk = "$env:LOCALAPPDATA\Android\Sdk"
-$bt = (Get-ChildItem "$sdk\build-tools" | Sort-Object Name | Select-Object -Last 1).FullName
-$androidJar = (Get-ChildItem "$sdk\platforms\*\android.jar" | Sort-Object FullName | Select-Object -Last 1).FullName
+# Native frpc libraries are too big for git: fetch them from the GitHub release, always verify SHA-256
+$libsDir = Join-Path $PSScriptRoot 'libs'
+$libSums = @(Get-Content (Join-Path $PSScriptRoot 'libs.sha256') | Where-Object { $_.Trim() } | ForEach-Object {
+  $hash, $rel = $_.Trim() -split '\s+', 2
+  [pscustomobject]@{ Hash = $hash; Path = (Join-Path $libsDir $rel) }
+})
+if ($libSums | Where-Object { -not (Test-Path $_.Path) }) {
+  $libsUrl = 'https://github.com/fedor655/cn-exit-proxy/releases/download/v2.3.0/android-libs-frpc.zip'
+  $libsZip = Join-Path ([IO.Path]::GetTempPath()) ("android-libs-frpc-{0}.zip" -f [guid]::NewGuid().ToString('N'))
+  Write-Host "Downloading native libraries: $libsUrl"
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $ProgressPreference = 'SilentlyContinue'
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri $libsUrl -OutFile $libsZip
+    Expand-Archive -Path $libsZip -DestinationPath $libsDir -Force
+  } finally {
+    Remove-Item -Force $libsZip -ErrorAction SilentlyContinue
+  }
+}
+foreach ($lib in $libSums) {
+  if ((Get-FileHash -Algorithm SHA256 $lib.Path).Hash -ne $lib.Hash) {
+    throw "SHA-256 mismatch: $($lib.Path) (update android\libs.sha256 if you replaced it on purpose)"
+  }
+}
+
+$sdk = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, "$env:LOCALAPPDATA\Android\Sdk") | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+if (-not $sdk) { throw 'Android SDK not found: install it or set ANDROID_HOME' }
+$bt = (Get-ChildItem "$sdk\build-tools" -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1).FullName
+if (-not $bt) { throw "Android SDK build-tools not found in $sdk" }
+$androidJar = (Get-ChildItem "$sdk\platforms\*\android.jar" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1).FullName
+if (-not $androidJar) { throw "Android SDK platform (android.jar) not found in $sdk" }
+if (-not (Get-Command javac -ErrorAction SilentlyContinue)) { throw 'javac not found: install JDK 11 or newer and add it to PATH' }
 
 # Stage in ASCII-only path because Android build-tools (aapt2/apksigner) fail on Cyrillic paths
 $stage = "$env:LOCALAPPDATA\cn-exit-proxy\build_stage"

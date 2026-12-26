@@ -42,7 +42,11 @@
 2. Проксируйте `/cn-api/` и `/~!frp` в `nginx` (HTTPS/WSS), откройте диапазон `allowPorts` (`11084..11099`, `proxyBindAddr = "127.0.0.1"`) в `frps.toml` и добавьте SOCKS5-мосты в `xray` выше правила `geoip:private -> block`.
 
 ### 3. Сборка для друзей
-* **Android:** положите `libfrpc.so` для нужных ABI в `android/libs/<abi>/` и запустите `powershell -ExecutionPolicy Bypass -File android/build-apk.ps1` → `out/CN-Exit.apk`.
+* **Android:** установите [JDK](https://adoptium.net/) 11 или новее (`javac` должен быть в `PATH`) и Android SDK с `build-tools` и `platforms` (проверено на версии 35), заполните `CN_API_URL` и `CN_API_KEY` в `.env` и запустите `powershell -ExecutionPolicy Bypass -File android/build-apk.ps1` → `out/CN-Exit.apk`.
+  * SDK ищется в `ANDROID_HOME`, `ANDROID_SDK_ROOT` или `%LOCALAPPDATA%\Android\Sdk`.
+  * Нативные `libfrpc.so` (сборки [frp](https://github.com/fatedier/frp) под Android) скрипт сам скачает из релиза и сверит с `android/libs.sha256`.
+  * Ключ подписи создаётся при первой сборке в `%LOCALAPPDATA%\cn-exit-proxy\release.keystore`. Сохраните его копию: APK с другой подписью не установится поверх уже стоящего приложения. В git его не добавляйте.
+  * API-ключ встраивается в APK, поэтому готовый файл не выкладывайте в открытый доступ.
 * **Windows:** положите `frpc.exe` и `xray.exe` в `node-pc/` и запустите `powershell -ExecutionPolicy Bypass -File node-pc/build-node-win.ps1` → `out/cn-node-win.zip`.
 
 ### 4. Подключение со своего ПК
